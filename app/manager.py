@@ -14,6 +14,12 @@ Lifecycle::
 A READY reply is accepted *only* for the exact instance created by the most
 recent start() call and *only* while the job is in STARTING. Once release has
 been accepted, no response — however late — can flip the job back to READY.
+
+Drill control (open/status/release of the sample route's stall budget) is
+forwarded to the worker over its own port and is gated on BOTH the job id and
+the instance id of the current READY instance. After the job starts releasing
+or a retry replaces the instance, requests naming the old instance are
+rejected instead of being forwarded to whatever now happens to own the port.
 """
 from __future__ import annotations
 
@@ -28,7 +34,7 @@ from enum import Enum
 from typing import Optional
 
 from .config import Settings
-from .http_client import HealthCheckError, get_json
+from .http_client import HealthCheckError, get_json, post_json
 from .port_pool import PortPool
 
 WORKER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_worker.py")
@@ -57,6 +63,14 @@ class JobNotFound(Exception):
 
 class WorkerStartError(Exception):
     """The worker process could not even be spawned (HTTP 500)."""
+
+
+class DrillConflict(Exception):
+    """Drill request names a job/instance that is not the current READY one."""
+
+
+class DrillUnavailable(Exception):
+    """The worker could not be reached for a drill control request."""
 
 
 @dataclass
@@ -177,6 +191,71 @@ class JobManager:
         job.supervisor_task = asyncio.create_task(self._supervise(job))
         return job
 
+    # --------------------------------------------------------------- drills
+    def _drill_target(self, job_id: str, instance_id: str) -> Job:
+        """Resolve job+instance to a live READY worker or raise.
+
+        Rejects (with :class:`DrillConflict`) as soon as release has been
+        accepted, a retry has stamped a new instance, or the worker is not the
+        verified READY one — so stale-instance control requests can never
+        leak through to a different process that now owns the recycled port.
+        """
+        job = self._get(job_id)
+        if job.state is not JobState.READY:
+            raise DrillConflict(
+                f"job {job_id} is {job.state.value}; drill control requires READY"
+            )
+        if job.instance_id != instance_id:
+            raise DrillConflict(
+                f"instance {instance_id} is stale; current instance is "
+                f"{job.instance_id}"
+            )
+        return job
+
+    async def open_drill(self, job_id: str, instance_id: str,
+                         max_stalled: int) -> dict[str, object]:
+        job = self._drill_target(job_id, instance_id)
+        body = await self._forward(job, job_id, instance_id, "POST", "/drill/open",
+                                   {"max_stalled": max_stalled})
+        return body
+
+    async def drill_status(self, job_id: str, instance_id: str) -> dict[str, object]:
+        job = self._drill_target(job_id, instance_id)
+        return await self._forward(job, job_id, instance_id, "GET", "/drill/status")
+
+    async def release_drill(self, job_id: str, instance_id: str) -> dict[str, object]:
+        job = self._drill_target(job_id, instance_id)
+        return await self._forward(job, job_id, instance_id, "POST", "/drill/release",
+                                   {})
+
+    async def _forward(
+        self, job: Job, job_id: str, instance_id: str, method: str, path: str,
+        payload: dict[str, object] | None = None,
+    ) -> dict[str, object]:
+        headers = _identity_headers(job_id, instance_id)
+        try:
+            if method == "GET":
+                resp = await get_json(
+                    self._pool.host, job.port, path,
+                    timeout=self._settings.drill_timeout, headers=headers,
+                )
+            else:
+                resp = await post_json(
+                    self._pool.host, job.port, path, payload or {},
+                    timeout=self._settings.drill_timeout, headers=headers,
+                )
+        except HealthCheckError as exc:
+            raise DrillUnavailable(f"worker unreachable: {exc}") from exc
+        # Re-check after the round trip: if release was accepted (or a retry
+        # replaced the instance) while the request was in flight, this reply
+        # belongs to a stale instance and must not be reported as success.
+        if job.state is not JobState.READY or job.instance_id != instance_id:
+            raise DrillConflict(
+                f"job {job_id} left READY (state={job.state.value}, "
+                f"instance={job.instance_id}) during the drill request"
+            )
+        return _drill_payload(resp, expected_status=200)
+
     # ---------------------------------------------------------- supervision
     async def _supervise(self, job: Job) -> None:
         """Poll /health until the expected instance answers or startup fails."""
@@ -290,6 +369,13 @@ class JobManager:
         )
 
         await self._cancel_supervision(job)
+
+        # A drill may have left client connections stalled mid-body; ending it
+        # before the worker is torn down lets them finish on their own
+        # connection instead of being cut off by SIGTERM.
+        if previous is JobState.READY:
+            await self._end_drill_for_release(job)
+
         await self._stop_process(job)
         await self._pool.rebind_and_return(job.port)
 
@@ -301,6 +387,38 @@ class JobManager:
             flush=True,
         )
         return job
+
+    async def _end_drill_for_release(self, job: Job) -> None:
+        """Best-effort: let stalled sample responses finish before shutdown."""
+        if job.pid is None:
+            return
+        # The worker is still alive, but the job is already RELEASING, so the
+        # public drill gates would reject it: talk to the worker directly with
+        # the current identity headers instead.
+        headers = _identity_headers(job.job_id, job.instance_id or "")
+        try:
+            resp = await post_json(
+                self._pool.host, job.port, "/drill/release", {},
+                timeout=self._settings.health_timeout, headers=headers,
+            )
+        except HealthCheckError:
+            return  # a drill may not have been opened at all
+        if resp.status != 200 or not resp.body.get("was_active"):
+            return  # nothing to drain
+        # Give the worker a short, bounded window to flush the released
+        # bodies before SIGTERM cuts the process (and its sockets) off.
+        deadline = time.monotonic() + self._settings.drill_drain_timeout
+        while time.monotonic() < deadline:
+            try:
+                status = await get_json(
+                    self._pool.host, job.port, "/drill/status",
+                    timeout=self._settings.health_timeout, headers=headers,
+                )
+            except HealthCheckError:
+                return
+            if status.status != 200 or status.body.get("stalled") == 0:
+                return
+            await asyncio.sleep(0.05)
 
     async def _stop_process(self, job: Job) -> None:
         proc = job.proc
@@ -367,3 +485,19 @@ class JobManager:
 
     def list_jobs(self) -> list[dict[str, object]]:
         return [j.public() for j in self._jobs.values()]
+
+
+def _identity_headers(job_id: str, instance_id: str) -> dict[str, str]:
+    return {"X-Job-Id": job_id, "X-Instance-Id": instance_id}
+
+
+def _drill_payload(resp, expected_status: int) -> dict[str, object]:
+    body = dict(resp.body)
+    body["worker_status"] = resp.status
+    if resp.status != expected_status:
+        # The worker rejected the identity (e.g. it already moved on); the
+        # control plane reports it as a conflict rather than a success.
+        raise DrillConflict(
+            f"worker refused drill control with HTTP {resp.status}: {body}"
+        )
+    return body

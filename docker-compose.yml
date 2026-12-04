@@ -20,6 +20,8 @@ services:
       STARTUP_TIMEOUT: "30"
       RELEASE_TIMEOUT: "10"
       RELEASE_SIGTERM_GRACE: "1.5"
+      DRILL_TIMEOUT: "5"
+      DRILL_DRAIN_TIMEOUT: "1"
     restart: "no"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"]

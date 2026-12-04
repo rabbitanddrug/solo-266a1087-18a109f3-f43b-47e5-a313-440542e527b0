@@ -49,6 +49,11 @@ class Settings:
     startup_timeout: float
     release_timeout: float
     sigterm_grace: float
+    # Control-plane -> worker call budget for drill open/status/release.
+    drill_timeout: float = 5.0
+    # How long a job release waits for drill-stalled bodies to flush after it
+    # ends the drill, before SIGTERM stops the worker.
+    drill_drain_timeout: float = 1.0
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -63,6 +68,8 @@ class Settings:
             startup_timeout=_float("STARTUP_TIMEOUT", 30.0),
             release_timeout=_float("RELEASE_TIMEOUT", 10.0),
             sigterm_grace=_float("RELEASE_SIGTERM_GRACE", 1.5),
+            drill_timeout=_float("DRILL_TIMEOUT", 5.0),
+            drill_drain_timeout=_float("DRILL_DRAIN_TIMEOUT", 1.0),
         )
 
 
