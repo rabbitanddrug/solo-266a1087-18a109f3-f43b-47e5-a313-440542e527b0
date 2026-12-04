@@ -1,0 +1,12 @@
+# Optional variant: also publish the leased test ports to the *host* loopback.
+# Required only when CI clients run on the host rather than inside the
+# container network. Note docker-proxy forwards published ports regardless of
+# the in-container bind address, so host-side clients can reach the workers
+# even though inside the container they remain loopback-bound.
+#
+# Usage: docker compose -f docker-compose.yml -f docker-compose.hostports.yml up -d
+services:
+  allocator:
+    ports:
+      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:19000-19003:19000-19003"

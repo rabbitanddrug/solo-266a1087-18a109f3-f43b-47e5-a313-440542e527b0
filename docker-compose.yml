@@ -1,0 +1,28 @@
+# Default deployment: everything stays on loopback *inside* the container.
+#
+# CI talks to the control API via `docker compose exec allocator curl ...`,
+# and the leased test ports are bound on the container's 127.0.0.1 — exactly
+# the loopback semantics required by the design. Only the control API is
+# published to the host (127.0.0.1:8000).
+services:
+  allocator:
+    build: .
+    image: loopback-port-allocator:dev
+    container_name: loopback-port-allocator
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      # Small configurable port band.
+      PORT_RANGE: "19000-19003"
+      BIND_HOST: "127.0.0.1"
+      POLL_INTERVAL: "0.1"
+      HEALTH_TIMEOUT: "1.0"
+      STARTUP_TIMEOUT: "30"
+      RELEASE_TIMEOUT: "10"
+      RELEASE_SIGTERM_GRACE: "1.5"
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
